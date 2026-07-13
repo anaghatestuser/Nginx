@@ -1781,6 +1781,13 @@ ngx_http_v2_state_process_header(ngx_http_v2_connection_t *h2c, u_char *pos,
     }
 
     if (header->name.data[0] == ':') {
+        if (h2c->state.stream->regular_header_seen) {
+            ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                          "client sent out of order pseudo-headers");
+            ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
+            goto error;
+        }
+
         rc = ngx_http_v2_pseudo_header(r, header);
 
         if (rc == NGX_OK) {
@@ -1802,6 +1809,8 @@ ngx_http_v2_state_process_header(ngx_http_v2_connection_t *h2c, u_char *pos,
 
         return ngx_http_v2_connection_error(h2c, NGX_HTTP_V2_INTERNAL_ERROR);
     }
+
+    h2c->state.stream->regular_header_seen = 1;
 
     if (r->invalid_header) {
         cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
