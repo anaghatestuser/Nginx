@@ -197,6 +197,8 @@ ngx_http_tunnel_handler(ngx_http_request_t *r)
     u->abort_request = ngx_http_tunnel_abort_request;
     u->finalize_request = ngx_http_tunnel_finalize_request;
 
+    u->upgrade = 1;
+
     rc = ngx_http_read_client_request_body(r, ngx_http_upstream_init);
 
     if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
@@ -257,7 +259,16 @@ ngx_http_tunnel_eval(ngx_http_request_t *r, ngx_http_tunnel_loc_conf_t *tlcf)
 static ngx_int_t
 ngx_http_tunnel_create_request(ngx_http_request_t *r)
 {
-    /* u->request_bufs = NULL */
+
+    /*
+     * On HTTP/2 and HTTP/3, upstream initialization may set u->request_bufs
+     * to r->request_body->bufs when the client sends data early.  Concatenating
+     * the chain with itself would create a circular list and cause the output
+     * filter to allocate chain links indefinitely.  The condition is
+     * timing-dependent.
+     */
+
+    r->upstream->request_bufs = NULL;
 
     return NGX_OK;
 }
@@ -286,7 +297,6 @@ ngx_http_tunnel_process_header(ngx_http_request_t *r)
 
     r->keepalive = 0;
     u->keepalive = 0;
-    u->upgrade = 1;
 
     return NGX_OK;
 }

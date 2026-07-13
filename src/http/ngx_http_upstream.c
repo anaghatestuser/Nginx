@@ -62,7 +62,7 @@ static ngx_int_t ngx_http_upstream_process_trailers(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
 static void ngx_http_upstream_send_response(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
-static void ngx_http_upstream_upgrade(ngx_http_request_t *r,
+static ngx_int_t ngx_http_upstream_upgrade(ngx_http_request_t *r,
     ngx_http_upstream_t *u);
 static void ngx_http_upstream_upgraded_read_downstream(ngx_http_request_t *r);
 static void ngx_http_upstream_upgraded_write_downstream(ngx_http_request_t *r);
@@ -2280,6 +2280,11 @@ ngx_http_upstream_send_request_body(ngx_http_request_t *r,
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "http upstream send request body");
 
+    if (u->conf->ignore_input && u->request_bufs == NULL) {
+        u->request_sent = 1;
+        return NGX_OK;
+    }
+
     if (!r->request_body_no_buffering) {
 
         /* buffered request body */
@@ -2309,8 +2314,21 @@ ngx_http_upstream_send_request_body(ngx_http_request_t *r,
         out = u->request_bufs;
 
         if (r->request_body->bufs) {
-            for (cl = out; cl->next; cl = cl->next) { /* void */ }
-            cl->next = r->request_body->bufs;
+
+            /*
+             * u->request_bufs may already point to the preread request-body
+             * chain if create_request() did not create a separate upstream
+             * request chain. This prevents a circular linked list.
+             */
+            if (out == NULL) {
+                out = r->request_body->bufs;
+
+            } else if (out != r->request_body->bufs) {
+                for (cl = out; cl->next; cl = cl->next) { /* void */ }
+
+                cl->next = r->request_body->bufs;
+            }
+
             r->request_body->bufs = NULL;
         }
 
@@ -3268,7 +3286,7 @@ static void
 ngx_http_upstream_send_response(ngx_http_request_t *r, ngx_http_upstream_t *u)
 {
     ssize_t                    n;
-    ngx_int_t                  rc;
+    ngx_int_t                  rc, urc;
     ngx_event_pipe_t          *p;
     ngx_connection_t          *c;
     ngx_http_core_loc_conf_t  *clcf;
@@ -3292,8 +3310,14 @@ ngx_http_upstream_send_response(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
 #endif
 
-        ngx_http_upstream_upgrade(r, u);
-        return;
+        urc = ngx_http_upstream_upgrade(r, u);
+
+        if (urc == NGX_DECLINED) {
+            u->upgrade = 0;
+
+        } else {
+            return;
+        }
     }
 
     c = r->connection;
@@ -3607,7 +3631,7 @@ ngx_http_upstream_send_response(ngx_http_request_t *r, ngx_http_upstream_t *u)
 }
 
 
-static void
+static ngx_int_t
 ngx_http_upstream_upgrade(ngx_http_request_t *r, ngx_http_upstream_t *u)
 {
     ngx_connection_t          *c;
@@ -3616,13 +3640,19 @@ ngx_http_upstream_upgrade(ngx_http_request_t *r, ngx_http_upstream_t *u)
     c = r->connection;
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
 
-    /* TODO: prevent upgrade if not requested or not possible */
+    /* prevent upgrade if not requested or not possible */
+
+    if (r->method != NGX_HTTP_CONNECT
+        && u->headers_in.status_n != NGX_HTTP_SWITCHING_PROTOCOLS)
+    {
+        return NGX_DECLINED;
+    }
 
     if (r != r->main) {
         ngx_log_error(NGX_LOG_ERR, c->log, 0,
                       "connection upgrade in subrequest");
         ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
-        return;
+        return NGX_ERROR;
     }
 
     r->keepalive = 0;
@@ -3635,20 +3665,42 @@ ngx_http_upstream_upgrade(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
     if (clcf->tcp_nodelay) {
 
-        if (ngx_tcp_nodelay(c) != NGX_OK) {
-            ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
-            return;
+#if (NGX_HTTP_V2)
+
+        if (r->stream) {
+            /* Set tcp nodelay for HTTP/2 TCP socket */
+            if (ngx_tcp_nodelay(r->stream->connection->connection) != NGX_OK) {
+                ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
+                return NGX_ERROR;
+            }
+
+        } else
+
+#endif
+
+#if (NGX_HTTP_V3)
+
+        if (r->http_version == NGX_HTTP_VERSION_30) {
+            /* void */
+        } else
+
+#endif
+        {
+            if (ngx_tcp_nodelay(c) != NGX_OK) {
+                ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
+                return NGX_ERROR;
+            }
         }
 
         if (ngx_tcp_nodelay(u->peer.connection) != NGX_OK) {
             ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
-            return;
+            return NGX_ERROR;
         }
     }
 
     if (ngx_http_send_special(r, NGX_HTTP_FLUSH) == NGX_ERROR) {
         ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
-        return;
+        return NGX_ERROR;
     }
 
     if (u->peer.connection->read->ready
@@ -3656,10 +3708,12 @@ ngx_http_upstream_upgrade(ngx_http_request_t *r, ngx_http_upstream_t *u)
     {
         ngx_post_event(c->read, &ngx_posted_events);
         ngx_http_upstream_process_upgraded(r, 1, 1);
-        return;
+        return NGX_OK;
     }
 
     ngx_http_upstream_process_upgraded(r, 0, 1);
+
+    return NGX_OK;
 }
 
 
@@ -3700,19 +3754,33 @@ ngx_http_upstream_process_upgraded(ngx_http_request_t *r,
     size_t                     size;
     ssize_t                    n;
     ngx_buf_t                 *b;
-    ngx_uint_t                 flags;
+    ngx_int_t                  rc;
+    ngx_uint_t                 flags, framed;
+    ngx_chain_t               *out, *ln;
     ngx_connection_t          *c, *downstream, *upstream, *dst, *src;
     ngx_http_upstream_t       *u;
     ngx_http_core_loc_conf_t  *clcf;
 
     c = r->connection;
     u = r->upstream;
+    downstream = c;
+    upstream = u->peer.connection;
+    framed = 0;
+
+#if (NGX_HTTP_V2)
+    if (r->stream) {
+        framed = 1;
+    }
+#endif
+
+#if (NGX_HTTP_V3)
+    if (r->http_version == NGX_HTTP_VERSION_30) {
+        framed = 1;
+    }
+#endif
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0,
                    "http upstream process upgraded, fu:%ui", from_upstream);
-
-    downstream = c;
-    upstream = u->peer.connection;
 
     if (downstream->write->timedout) {
         c->timedout = 1;
@@ -3727,95 +3795,235 @@ ngx_http_upstream_process_upgraded(ngx_http_request_t *r,
         return;
     }
 
-    if (from_upstream) {
-        src = upstream;
-        dst = downstream;
+    if (framed && from_upstream) {
         b = &u->buffer;
 
-    } else {
-        src = downstream;
-        dst = upstream;
-        b = &u->from_client;
+        for ( ;; ) {
 
-        if (r->header_in->last > r->header_in->pos) {
-            b = r->header_in;
-            b->end = b->last;
-            do_write = 1;
-        }
+            if (do_write) {
 
-        if (b->start == NULL) {
-            b->start = ngx_palloc(r->pool, u->conf->buffer_size);
-            if (b->start == NULL) {
-                ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
-                return;
+                if (u->out_bufs || u->busy_bufs || downstream->buffered
+#if (NGX_HTTP_V2)
+                    || (r->stream
+                        && r->stream->connection->connection->buffered)
+#endif
+                   )
+                {
+                    rc = ngx_http_output_filter(r, u->out_bufs);
+
+                    if (rc == NGX_ERROR) {
+                        ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
+                        return;
+                    }
+
+                    ngx_chain_update_chains(r->pool, &u->free_bufs,
+                                            &u->busy_bufs, &u->out_bufs,
+                                            u->output.tag);
+                }
+
+                if (u->busy_bufs == NULL) {
+                    b->pos = b->start;
+                    b->last = b->start;
+                }
             }
 
-            b->pos = b->start;
-            b->last = b->start;
-            b->end = b->start + u->conf->buffer_size;
-            b->temporary = 1;
-            b->tag = u->output.tag;
-        }
-    }
+            size = b->end - b->last;
 
-    for ( ;; ) {
+            if (size
+                && upstream->read->ready
+                && u->busy_bufs == NULL
+                && !downstream->buffered
+#if (NGX_HTTP_V2)
+                && !(r->stream
+                     && r->stream->connection->connection->buffered)
+#endif
+               )
+            {
 
-        if (do_write) {
+                n = upstream->recv(upstream, b->last, size);
 
-            size = b->last - b->pos;
+                if (n == NGX_AGAIN || n == 0) {
+                    break;
+                }
 
-            if (size && dst->write->ready) {
+                if (n > 0) {
+                    u->state->bytes_received += n;
 
-                n = dst->send(dst, b->pos, size);
+                    if (ngx_http_upstream_non_buffered_filter(r, n)
+                        == NGX_ERROR)
+                    {
+                        ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
+                        return;
+                    }
+
+                    do_write = 1;
+                    continue;
+                }
 
                 if (n == NGX_ERROR) {
+                    upstream->read->eof = 1;
+                }
+            }
+
+            break;
+        }
+
+    } else if (framed) {
+        out = NULL;
+
+        if (r->request_body) {
+            out = r->request_body->bufs;
+            r->request_body->bufs = NULL;
+        }
+
+        for ( ;; ) {
+
+            if (do_write) {
+                rc = ngx_output_chain(&u->output, out);
+
+                if (rc == NGX_ERROR) {
                     ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
                     return;
                 }
 
-                if (n > 0) {
-                    b->pos += n;
+                while (out) {
+                    ln = out;
+                    out = out->next;
+                    ngx_free_chain(r->pool, ln);
+                }
 
-                    if (b->pos == b->last) {
-                        b->pos = b->start;
-                        b->last = b->start;
-                    }
+                u->request_body_blocked = (rc == NGX_AGAIN);
+
+                if (rc == NGX_AGAIN) {
+                    break;
                 }
             }
-        }
 
-        size = b->end - b->last;
+            if (out == NULL && r->reading_body) {
+                rc = ngx_http_read_unbuffered_request_body(r);
 
-        if (size && src->read->ready) {
+                if (rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+                    ngx_http_upstream_finalize_request(r, u, rc);
+                    return;
+                }
 
-            n = src->recv(src, b->last, size);
+                out = r->request_body->bufs;
+                r->request_body->bufs = NULL;
+            }
 
-            if (n == NGX_AGAIN || n == 0) {
+            if (out == NULL) {
                 break;
             }
 
-            if (n > 0) {
+            do_write = 1;
+        }
+
+    } else {
+        if (from_upstream) {
+            src = upstream;
+            dst = downstream;
+            b = &u->buffer;
+
+        } else {
+            src = downstream;
+            dst = upstream;
+            b = &u->from_client;
+
+            if (r->header_in->last > r->header_in->pos) {
+                b = r->header_in;
+                b->end = b->last;
                 do_write = 1;
-                b->last += n;
-
-                if (from_upstream) {
-                    u->state->bytes_received += n;
-                }
-
-                continue;
             }
 
-            if (n == NGX_ERROR) {
-                src->read->eof = 1;
+            if (b->start == NULL) {
+                b->start = ngx_palloc(r->pool, u->conf->buffer_size);
+                if (b->start == NULL) {
+                    ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
+                    return;
+                }
+
+                b->pos = b->start;
+                b->last = b->start;
+                b->end = b->start + u->conf->buffer_size;
+                b->temporary = 1;
+                b->tag = u->output.tag;
             }
         }
 
-        break;
+        for ( ;; ) {
+
+            if (do_write) {
+
+                size = b->last - b->pos;
+
+                if (size && dst->write->ready) {
+
+                    n = dst->send(dst, b->pos, size);
+
+                    if (n == NGX_ERROR) {
+                        ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
+                        return;
+                    }
+
+                    if (n > 0) {
+                        b->pos += n;
+
+                        if (b->pos == b->last) {
+                            b->pos = b->start;
+                            b->last = b->start;
+                        }
+                    }
+                }
+            }
+
+            size = b->end - b->last;
+
+            if (size && src->read->ready) {
+
+                n = src->recv(src, b->last, size);
+
+                if (n == NGX_AGAIN || n == 0) {
+                    break;
+                }
+
+                if (n > 0) {
+                    do_write = 1;
+                    b->last += n;
+
+                    if (from_upstream) {
+                        u->state->bytes_received += n;
+                    }
+
+                    continue;
+                }
+
+                if (n == NGX_ERROR) {
+                    src->read->eof = 1;
+                }
+            }
+
+            break;
+        }
     }
 
-    if ((upstream->read->eof && u->buffer.pos == u->buffer.last)
-        || (downstream->read->eof && u->from_client.pos == u->from_client.last)
-        || (downstream->read->eof && upstream->read->eof))
+    if (framed) {
+        if (((upstream->read->eof || upstream->read->error)
+             && u->out_bufs == NULL
+             && u->busy_bufs == NULL
+             && !downstream->buffered)
+            || downstream->read->eof
+            || downstream->read->error)
+        {
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
+                           "http upstream upgraded done");
+            ngx_http_upstream_finalize_request(r, u, 0);
+            return;
+        }
+
+    } else if ((upstream->read->eof && u->buffer.pos == u->buffer.last)
+               || (downstream->read->eof
+                   && u->from_client.pos == u->from_client.last)
+               || (downstream->read->eof && upstream->read->eof))
     {
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0,
                        "http upstream upgraded done");
@@ -3858,23 +4066,27 @@ ngx_http_upstream_process_upgraded(ngx_http_request_t *r,
         ngx_del_timer(upstream->read);
     }
 
-    if (ngx_handle_write_event(downstream->write, clcf->send_lowat)
-        != NGX_OK)
-    {
-        ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
-        return;
+    if (!framed || downstream->data == r) {
+        if (ngx_handle_write_event(downstream->write, clcf->send_lowat)
+            != NGX_OK)
+        {
+            ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
+            return;
+        }
     }
 
-    if (downstream->read->eof || downstream->read->error) {
-        flags = NGX_CLOSE_EVENT;
+    if (!framed) {
+        if (downstream->read->eof || downstream->read->error) {
+            flags = NGX_CLOSE_EVENT;
 
-    } else {
-        flags = 0;
-    }
+        } else {
+            flags = 0;
+        }
 
-    if (ngx_handle_read_event(downstream->read, flags) != NGX_OK) {
-        ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
-        return;
+        if (ngx_handle_read_event(downstream->read, flags) != NGX_OK) {
+            ngx_http_upstream_finalize_request(r, u, NGX_ERROR);
+            return;
+        }
     }
 
     if (downstream->write->active && !downstream->write->ready) {
