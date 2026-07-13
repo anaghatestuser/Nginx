@@ -257,8 +257,10 @@ typedef struct {
 #endif
 
     ngx_str_t                        module;
+    size_t                           socket_rcvbuf;
+    size_t                           socket_sndbuf;
 
-    NGX_COMPAT_BEGIN(5)
+    NGX_COMPAT_BEGIN(3)
     NGX_COMPAT_END
 } ngx_http_upstream_conf_t;
 
